@@ -116,7 +116,7 @@ from ._thread_data import (
 )
 from ._thread_group import _require_complete_warp_partition
 from ._typing import BlockGroup, SingleThreadGroup, WarpGroup
-from ._validation import _validate_temp_storage
+from ._validation import _is_dtype_selector, _validate_temp_storage
 
 _ItemT = TypeVar("_ItemT", bound=NumericScalar)
 
@@ -198,9 +198,9 @@ def reduce(
     Parameters
     ----------
     group : ThreadGroup
-        With ``this_thread()``, each caller sums its own ``Int32`` or
-        ``Float32`` items. A thread may call it inside a branch and in a
-        partial warp. It uses registers and requires no synchronization.
+        With ``this_thread()``, each caller sums its own items. A thread
+        may call it inside a branch and in a partial warp. It uses
+        registers and requires no synchronization.
 
         For a collective, pass ``this_block()``, ``this_warp()``, or
         ``this_warp().group_by(n)`` with ``n`` of 1, 2, 4, 8, 16 or 32,
@@ -216,7 +216,8 @@ def reduce(
     value : scalar, readable payload, CuTe register tensor or TensorSSA
         One scalar per thread or a payload. Every item of a payload goes
         into the result. A register tensor or ``TensorSSA`` is read as a
-        payload. A scalar or an item has one of the ten element types
+        payload. For ``this_thread()``, the element type is ``Int32`` or
+        ``Float32``. Block and warp groups accept the ten element types
         listed under :ref:`ThreadData <coop-thread-data>`. A Python integer
         passed as the scalar is taken as ``Int32`` and a Python float as
         ``Float32``.
@@ -235,10 +236,13 @@ def reduce(
         function is rejected when the kernel is compiled, Python's ``min``
         and ``max`` included: write ``"min"`` and ``"max"``.
     initial_value : scalar, optional
-        For ``this_thread()``. Include this seed once in the sum. A typed
-        seed has the same element type as the items. Each thread may supply a
-        different value. A single item with the seed omitted returns that
-        item.
+        Each calling thread may supply its own seed, included once in
+        its sum. A CuTe or NumPy scalar must have the same element type
+        as the items. An ``Int32`` sum accepts a Python ``int`` seed. A
+        ``Float32`` sum converts a Python ``int`` or ``float`` seed to
+        ``Float32``. Finite literals must fit the element type's range. With
+        one item and no seed, the caller receives that item. For blocks
+        and warps, leave ``initial_value`` at ``None``.
     valid_items : int or CuTe integer, optional
         For blocks and warps. The number of threads whose values go into
         the result, counted from rank 0. It is from one to the group's
@@ -278,8 +282,9 @@ def reduce(
     Notes
     -----
     A reduction regroups its operations, so the operator must be
-    associative. Floating-point results can differ from a sequential loop,
-    and integer results are computed in the element type.
+    associative. A floating-point sum can differ from a sequential loop.
+    The seed takes part in the reduction, so adding it to a finished sum
+    can also round differently. Integer results use the element type.
 
     See Also
     --------
@@ -342,14 +347,6 @@ def reduce(
             )
         _validate_temp_storage("reduce", temp_storage)
     op = normalize_operator(binary_op)
-    algorithm = _normalize_algorithm(algorithm)
-    valid_binding = _classify_valid_items(valid_items)
-    value = _coerce_thread_payload(
-        value,
-        scope=_SCOPE,
-        primitive_name="reduce",
-        arg_name="value",
-    )
     if group.kind == "thread":
         if op != "sum":
             raise NotImplementedError(
@@ -360,10 +357,25 @@ def reduce(
                 f"{_SCOPE}.reduce this_thread() does not accept "
                 "valid_items or algorithm"
             )
+        if _is_dtype_selector(value):
+            raise TypeError(
+                f"{_SCOPE}.reduce this_thread() value must be a scalar value "
+                "or a register payload"
+            )
+
+    value = _coerce_thread_payload(
+        value,
+        scope=_SCOPE,
+        primitive_name="reduce",
+        arg_name="value",
+    )
+    if group.kind == "thread":
         from ._lowering._reduce import provider_thread_sum
 
         return provider_thread_sum(value, initial_value=initial_value)
 
+    algorithm = _normalize_algorithm(algorithm)
+    valid_binding = _classify_valid_items(valid_items)
     launch = current_kernel_launch_facts()
     _require_complete_warp_partition(
         group, feature="reduce", exact_block_dim=launch.exact_block_dim
